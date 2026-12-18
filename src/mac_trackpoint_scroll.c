@@ -37,11 +37,17 @@ struct tick_timing {
     uint64_t intervals_us[TPSC_TICK_TIMING_CAPACITY];
     uint64_t lateness_us[TPSC_TICK_TIMING_CAPACITY];
     uint64_t callback_us[TPSC_TICK_TIMING_CAPACITY];
+    uint64_t hid_intervals_us[TPSC_TICK_TIMING_CAPACITY];
+    uint64_t idle_gaps_us[TPSC_TICK_TIMING_CAPACITY];
     size_t count;
     size_t interval_count;
+    size_t hid_interval_count;
+    size_t idle_gap_count;
     uint64_t window_start_us;
     uint64_t last_callback_us;
+    uint64_t last_hid_report_us;
     uint64_t scheduled_deadline_us;
+    bool interval_chain_active;
     bool enabled;
 };
 
@@ -140,9 +146,13 @@ tick_timing_reset(struct app *app, uint64_t now)
         return;
     stats->count = 0;
     stats->interval_count = 0;
+    stats->hid_interval_count = 0;
+    stats->idle_gap_count = 0;
     stats->window_start_us = now;
     stats->last_callback_us = 0;
+    stats->last_hid_report_us = 0;
     stats->scheduled_deadline_us = 0;
+    stats->interval_chain_active = false;
 }
 
 static void
@@ -158,12 +168,13 @@ tick_timing_record(struct app *app, uint64_t started,
     if (!stats->enabled)
         return;
 
-    if (stats->last_callback_us != 0 &&
+    if (stats->interval_chain_active && stats->last_callback_us != 0 &&
         stats->interval_count < TPSC_TICK_TIMING_CAPACITY) {
         interval = started - stats->last_callback_us;
         stats->intervals_us[stats->interval_count++] = interval;
     }
-    stats->last_callback_us = started;
+    if (stats->interval_chain_active)
+        stats->last_callback_us = started;
 
     if (stats->count < TPSC_TICK_TIMING_CAPACITY) {
         size_t i = stats->count++;
@@ -177,6 +188,10 @@ tick_timing_record(struct app *app, uint64_t started,
 
     qsort(stats->intervals_us, stats->interval_count,
           sizeof(stats->intervals_us[0]), compare_u64);
+    qsort(stats->hid_intervals_us, stats->hid_interval_count,
+          sizeof(stats->hid_intervals_us[0]), compare_u64);
+    qsort(stats->idle_gaps_us, stats->idle_gap_count,
+          sizeof(stats->idle_gaps_us[0]), compare_u64);
     qsort(stats->lateness_us, stats->count,
           sizeof(stats->lateness_us[0]), compare_u64);
     qsort(stats->callback_us, stats->count,
@@ -185,12 +200,18 @@ tick_timing_record(struct app *app, uint64_t started,
     {
         uint64_t interval_sum = 0;
         uint64_t callback_sum = 0;
+        uint64_t hid_interval_sum = 0;
+        uint64_t idle_gap_sum = 0;
         size_t i;
 
         for (i = 0; i < stats->interval_count; i++)
             interval_sum += stats->intervals_us[i];
         for (i = 0; i < stats->count; i++)
             callback_sum += stats->callback_us[i];
+        for (i = 0; i < stats->hid_interval_count; i++)
+            hid_interval_sum += stats->hid_intervals_us[i];
+        for (i = 0; i < stats->idle_gap_count; i++)
+            idle_gap_sum += stats->idle_gaps_us[i];
 
         fprintf(stderr,
                 "trackpoint: tick timing (%0.1fs): ticks=%zu rate=%0.1f/s "
@@ -198,7 +219,11 @@ tick_timing_record(struct app *app, uint64_t started,
                 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
                 " late_us[p95/p99/max]=%" PRIu64 "/%" PRIu64 "/%" PRIu64
                 " callback_us[mean/p95/p99/max]=%0.1f/%" PRIu64
-                "/%" PRIu64 "/%" PRIu64 "\n",
+                "/%" PRIu64 "/%" PRIu64
+                " chain_intervals=%zu hid_gap_us[mean/p95/p99/max]=%0.1f/%" PRIu64
+                "/%" PRIu64 "/%" PRIu64
+                " idle_gap_us[count/mean/p95/max]=%zu/%0.1f/%" PRIu64
+                "/%" PRIu64 "\n",
                 (double)elapsed / 1000000.0,
                 stats->count,
                 (double)stats->count * 1000000.0 / (double)elapsed,
@@ -213,11 +238,26 @@ tick_timing_record(struct app *app, uint64_t started,
                 (double)callback_sum / (double)stats->count,
                 timing_percentile(stats->callback_us, stats->count, 95),
                 timing_percentile(stats->callback_us, stats->count, 99),
-                stats->callback_us[stats->count - 1]);
+                stats->callback_us[stats->count - 1],
+                stats->interval_count,
+                stats->hid_interval_count
+                    ? (double)hid_interval_sum / (double)stats->hid_interval_count : 0.0,
+                timing_percentile(stats->hid_intervals_us, stats->hid_interval_count, 95),
+                timing_percentile(stats->hid_intervals_us, stats->hid_interval_count, 99),
+                stats->hid_interval_count
+                    ? stats->hid_intervals_us[stats->hid_interval_count - 1] : 0,
+                stats->idle_gap_count,
+                stats->idle_gap_count
+                    ? (double)idle_gap_sum / (double)stats->idle_gap_count : 0.0,
+                timing_percentile(stats->idle_gaps_us, stats->idle_gap_count, 95),
+                stats->idle_gap_count
+                    ? stats->idle_gaps_us[stats->idle_gap_count - 1] : 0);
     }
 
     stats->count = 0;
     stats->interval_count = 0;
+    stats->hid_interval_count = 0;
+    stats->idle_gap_count = 0;
     stats->window_start_us = finished;
 }
 
