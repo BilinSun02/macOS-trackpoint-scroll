@@ -269,6 +269,23 @@ macOS scroll units are not identical to libinput scroll units, so `scroll_scale`
 
 The carrier/rewrite step is intentional. Conventional VHID wheel reports were measured one-for-one at the CoreGraphics tap, but identical unit reports were expanded by macOS into strongly rate-dependent point deltas (up to roughly 95 pixels in the observed test). Rewriting those events with the core output removes that OS-level wheel acceleration while retaining a hardware-origin scroll event that macOS accepts.
 
+## Absolute-deadline scheduler experiment
+
+The `experiment/absolute-deadline-tick-scheduler` branch uses a one-shot
+Grand Central Dispatch timer on the main queue. Tick deadlines are based on
+the monotonic `mach_absolute_time()` clock and advanced from the previous
+deadline by the engine's configured tick period, rather than scheduling each
+new timer relative to callback completion.
+
+If a deadline is missed, the scheduler skips expired slots and schedules the
+next future deadline. It deliberately does not run catch-up callbacks in a
+burst. The timer is disarmed when the engine no longer needs ticks, preserving
+the idle-wakeup behavior.
+
+This is an experiment, not yet a validated performance improvement. Compare
+the opt-in timing diagnostics and real scrolling behavior against the
+`instrument/tick-scheduler-timing` branch on the same machine.
+
 ## Tick scheduler timing diagnostics
 
 To measure active-scroll timer cadence without logging every tick, build and
