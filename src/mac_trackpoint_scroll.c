@@ -979,7 +979,7 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
     time_us = now_us();
     status = tpsc_engine_tick(app->engine, time_us, &output);
     if (status != TPSC_OK) {
-        fprintf(stderr, "trackpoint: core tick failed: %d\\n", status);
+        fprintf(stderr, "trackpoint: core tick failed: %d\n", status);
         app->tick_timing.interval_chain_active = false;
         return;
     }
