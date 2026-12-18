@@ -38,6 +38,7 @@ struct tick_timing {
     uint64_t lateness_us[TPSC_TICK_TIMING_CAPACITY];
     uint64_t callback_us[TPSC_TICK_TIMING_CAPACITY];
     size_t count;
+    size_t interval_count;
     uint64_t window_start_us;
     uint64_t last_callback_us;
     uint64_t scheduled_deadline_us;
@@ -138,6 +139,7 @@ tick_timing_reset(struct app *app, uint64_t now)
     if (!stats->enabled)
         return;
     stats->count = 0;
+    stats->interval_count = 0;
     stats->window_start_us = now;
     stats->last_callback_us = 0;
     stats->scheduled_deadline_us = 0;
@@ -156,13 +158,15 @@ tick_timing_record(struct app *app, uint64_t started,
     if (!stats->enabled)
         return;
 
-    if (stats->last_callback_us != 0)
+    if (stats->last_callback_us != 0 &&
+        stats->interval_count < TPSC_TICK_TIMING_CAPACITY) {
         interval = started - stats->last_callback_us;
+        stats->intervals_us[stats->interval_count++] = interval;
+    }
     stats->last_callback_us = started;
 
     if (stats->count < TPSC_TICK_TIMING_CAPACITY) {
         size_t i = stats->count++;
-        stats->intervals_us[i] = interval;
         stats->lateness_us[i] = lateness;
         stats->callback_us[i] = duration;
     }
@@ -171,7 +175,7 @@ tick_timing_record(struct app *app, uint64_t started,
     if (elapsed < TPSC_TICK_TIMING_WINDOW_US || stats->count == 0)
         return;
 
-    qsort(stats->intervals_us, stats->count,
+    qsort(stats->intervals_us, stats->interval_count,
           sizeof(stats->intervals_us[0]), compare_u64);
     qsort(stats->lateness_us, stats->count,
           sizeof(stats->lateness_us[0]), compare_u64);
@@ -181,16 +185,12 @@ tick_timing_record(struct app *app, uint64_t started,
     {
         uint64_t interval_sum = 0;
         uint64_t callback_sum = 0;
-        size_t interval_count = 0;
         size_t i;
 
-        for (i = 0; i < stats->count; i++) {
-            if (stats->intervals_us[i] != 0) {
-                interval_sum += stats->intervals_us[i];
-                interval_count++;
-            }
+        for (i = 0; i < stats->interval_count; i++)
+            interval_sum += stats->intervals_us[i];
+        for (i = 0; i < stats->count; i++)
             callback_sum += stats->callback_us[i];
-        }
 
         fprintf(stderr,
                 "trackpoint: tick timing (%0.1fs): ticks=%zu rate=%0.1f/s "
@@ -202,11 +202,11 @@ tick_timing_record(struct app *app, uint64_t started,
                 (double)elapsed / 1000000.0,
                 stats->count,
                 (double)stats->count * 1000000.0 / (double)elapsed,
-                interval_count ? (double)interval_sum / (double)interval_count : 0.0,
-                timing_percentile(stats->intervals_us, stats->count, 50),
-                timing_percentile(stats->intervals_us, stats->count, 95),
-                timing_percentile(stats->intervals_us, stats->count, 99),
-                stats->intervals_us[stats->count - 1],
+                stats->interval_count ? (double)interval_sum / (double)stats->interval_count : 0.0,
+                timing_percentile(stats->intervals_us, stats->interval_count, 50),
+                timing_percentile(stats->intervals_us, stats->interval_count, 95),
+                timing_percentile(stats->intervals_us, stats->interval_count, 99),
+                stats->interval_count ? stats->intervals_us[stats->interval_count - 1] : 0,
                 timing_percentile(stats->lateness_us, stats->count, 95),
                 timing_percentile(stats->lateness_us, stats->count, 99),
                 stats->lateness_us[stats->count - 1],
@@ -217,6 +217,7 @@ tick_timing_record(struct app *app, uint64_t started,
     }
 
     stats->count = 0;
+    stats->interval_count = 0;
     stats->window_start_us = finished;
 }
 
@@ -936,7 +937,8 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
         arm_tick_timer(app) != 0)
         fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\\n");
 
-    tick_timing_record(app, callback_started_us, now_us(), deadline_us);
+    if (app->tick_timing.enabled)
+        tick_timing_record(app, callback_started_us, now_us(), deadline_us);
 }
 
 static bool
