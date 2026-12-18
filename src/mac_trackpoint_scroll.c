@@ -198,7 +198,7 @@ tick_timing_record(struct app *app, uint64_t started,
                 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
                 " late_us[p95/p99/max]=%" PRIu64 "/%" PRIu64 "/%" PRIu64
                 " callback_us[mean/p95/p99/max]=%0.1f/%" PRIu64
-                "/%" PRIu64 "/%" PRIu64 "\\n",
+                "/%" PRIu64 "/%" PRIu64 "\n",
                 (double)elapsed / 1000000.0,
                 stats->count,
                 (double)stats->count * 1000000.0 / (double)elapsed,
@@ -902,6 +902,7 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
 {
     struct app *app = context;
     struct tpsc_vec output;
+    uint64_t callback_started_us = now_us();
     uint64_t time_us;
     uint64_t deadline_us = app->tick_timing.scheduled_deadline_us;
     int status;
@@ -931,7 +932,7 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
                     horizontal, vertical);
     }
 
-    tick_timing_record(app, time_us, now_us(), deadline_us);
+    tick_timing_record(app, callback_started_us, now_us(), deadline_us);
 
     if (app->middle_down && tpsc_engine_needs_ticks(app->engine) &&
         arm_tick_timer(app) != 0)
