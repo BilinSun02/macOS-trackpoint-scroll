@@ -269,6 +269,27 @@ macOS scroll units are not identical to libinput scroll units, so `scroll_scale`
 
 The carrier/rewrite step is intentional. Conventional VHID wheel reports were measured one-for-one at the CoreGraphics tap, but identical unit reports were expanded by macOS into strongly rate-dependent point deltas (up to roughly 95 pixels in the observed test). Rewriting those events with the core output removes that OS-level wheel acceleration while retaining a hardware-origin scroll event that macOS accepts.
 
+## Tick scheduler timing diagnostics
+
+To measure active-scroll timer cadence without logging every tick, build and
+install with the opt-in environment variable:
+
+```sh
+MACOS_TRACKPOINT_TIMING_STATS=1 make clean install-user
+```
+
+The installer adds `--timing-stats` to the LaunchAgent arguments. Every five
+seconds of active middle-button scrolling, the daemon emits a summary to
+`~/Library/Logs/macOS-trackpoint-scroll/stderr.log` containing:
+
+- actual tick rate and inter-callback interval mean, p50, p95, p99, and maximum;
+- timer deadline lateness p95, p99, and maximum;
+- callback execution duration mean, p95, p99, and maximum.
+
+These diagnostics are disabled by default. They measure the host scheduler and
+callback path; they do not change the core's configured 2 ms logical tick
+period. Reinstall without `MACOS_TRACKPOINT_TIMING_STATS=1` to disable them.
+
 ## Manual diagnostic run
 
 For debugging outside launchd while matching the installed architecture:
