@@ -44,6 +44,9 @@ struct tick_timing {
     size_t interval_count;
     size_t hid_interval_count;
     size_t idle_gap_count;
+    uint64_t logical_ticks;
+    uint64_t catchup_callbacks;
+    uint32_t max_catchup_ticks;
     uint64_t window_start_us;
     uint64_t last_callback_us;
     uint64_t last_hid_report_us;
@@ -153,6 +156,9 @@ tick_timing_reset(struct app *app, uint64_t now)
     stats->interval_count = 0;
     stats->hid_interval_count = 0;
     stats->idle_gap_count = 0;
+    stats->logical_ticks = 0;
+    stats->catchup_callbacks = 0;
+    stats->max_catchup_ticks = 0;
     stats->window_start_us = now;
     stats->last_callback_us = 0;
     stats->last_hid_report_us = 0;
@@ -219,7 +225,7 @@ tick_timing_record(struct app *app, uint64_t started,
             idle_gap_sum += stats->idle_gaps_us[i];
 
         fprintf(stderr,
-                "trackpoint: tick timing (%0.1fs): ticks=%zu rate=%0.1f/s "
+                "trackpoint: tick timing (%0.1fs): callbacks=%zu rate=%0.1f/s "
                 "interval_us[mean/p50/p95/p99/max]=%0.1f/%" PRIu64
                 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
                 " late_us[p95/p99/max]=%" PRIu64 "/%" PRIu64 "/%" PRIu64
@@ -228,7 +234,9 @@ tick_timing_record(struct app *app, uint64_t started,
                 " chain_intervals=%zu hid_gap_us[mean/p95/p99/max]=%0.1f/%" PRIu64
                 "/%" PRIu64 "/%" PRIu64
                 " idle_gap_us[count/mean/p95/max]=%zu/%0.1f/%" PRIu64
-                "/%" PRIu64 "\n",
+                "/%" PRIu64
+                " logical_ticks=%" PRIu64 " catchup_callbacks=%" PRIu64
+                " max_catchup_ticks=%" PRIu32 "\n",
                 (double)elapsed / 1000000.0,
                 stats->count,
                 (double)stats->count * 1000000.0 / (double)elapsed,
@@ -256,13 +264,19 @@ tick_timing_record(struct app *app, uint64_t started,
                     ? (double)idle_gap_sum / (double)stats->idle_gap_count : 0.0,
                 timing_percentile(stats->idle_gaps_us, stats->idle_gap_count, 95),
                 stats->idle_gap_count
-                    ? stats->idle_gaps_us[stats->idle_gap_count - 1] : 0);
+                    ? stats->idle_gaps_us[stats->idle_gap_count - 1] : 0,
+                stats->logical_ticks,
+                stats->catchup_callbacks,
+                stats->max_catchup_ticks);
     }
 
     stats->count = 0;
     stats->interval_count = 0;
     stats->hid_interval_count = 0;
     stats->idle_gap_count = 0;
+    stats->logical_ticks = 0;
+    stats->catchup_callbacks = 0;
+    stats->max_catchup_ticks = 0;
     stats->window_start_us = finished;
 }
 
@@ -964,16 +978,17 @@ static void
 tick_callback(void *context)
 {
     struct app *app = context;
-    struct tpsc_vec output;
+    struct tpsc_vec output = { 0.0, 0.0 };
     uint64_t callback_started_us = now_us();
     uint64_t deadline_us = app->next_tick_deadline_us;
-    uint64_t time_us;
-    uint64_t finished_us;
+    uint64_t next_deadline_us = deadline_us;
     uint64_t interval_us = (uint64_t)tpsc_engine_tick_us(app->engine);
+    uint64_t finished_us;
+    uint32_t logical_ticks = 0;
     bool rearm;
     int status;
 
-    /* Dispatch timer is one-shot; disarm before doing engine work. */
+    /* The dispatch source is one-shot; disarm before doing engine work. */
     app->tick_scheduled = false;
     dispatch_source_set_timer(app->tick_source, DISPATCH_TIME_FOREVER,
                               DISPATCH_TIME_FOREVER, 0);
@@ -983,13 +998,29 @@ tick_callback(void *context)
         return;
     }
 
-    time_us = now_us();
-    status = tpsc_engine_tick(app->engine, time_us, &output);
-    if (status != TPSC_OK) {
-        fprintf(stderr, "trackpoint: core tick failed: %d\n", status);
-        app->tick_timing.interval_chain_active = false;
-        return;
-    }
+    /*
+     * Advance every logical engine slot whose deadline has elapsed. The
+     * reconstruction ring advances once per call, so skipping scheduler
+     * deadlines would stretch contribution lifetimes. Aggregate due outputs
+     * and post one combined scroll event instead of a burst of events.
+     */
+    do {
+        struct tpsc_vec tick_output;
+        uint64_t time_us = now_us();
+
+        status = tpsc_engine_tick(app->engine, time_us, &tick_output);
+        if (status != TPSC_OK) {
+            fprintf(stderr, "trackpoint: core tick failed: %d\n", status);
+            app->tick_timing.interval_chain_active = false;
+            return;
+        }
+
+        output.x += tick_output.x;
+        output.y += tick_output.y;
+        logical_ticks++;
+        next_deadline_us += interval_us;
+    } while (next_deadline_us <= now_us() &&
+             app->middle_down && tpsc_engine_needs_ticks(app->engine));
 
     if (output.x != 0.0 || output.y != 0.0) {
         double horizontal = app->x_sign * output.x * app->scroll_scale;
@@ -1003,30 +1034,25 @@ tick_callback(void *context)
 
     rearm = app->middle_down && tpsc_engine_needs_ticks(app->engine);
     if (rearm) {
-        /*
-         * Preserve the original monotonic phase. If processing/scheduling
-         * missed one or more slots, skip those slots rather than firing a
-         * burst of catch-up callbacks.
-         */
-        app->next_tick_deadline_us = deadline_us + interval_us;
-        finished_us = now_us();
-        if (app->next_tick_deadline_us <= finished_us) {
-            uint64_t missed =
-                (finished_us - app->next_tick_deadline_us) / interval_us + 1;
-            app->next_tick_deadline_us += missed * interval_us;
-        }
+        /* First unprocessed logical deadline; never silently discard slots. */
+        app->next_tick_deadline_us = next_deadline_us;
         if (schedule_tick_deadline(app) != 0) {
             fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\n");
             rearm = false;
         }
     }
 
-    if (app->tick_timing.enabled)
-        tick_timing_record(app, callback_started_us, now_us(), deadline_us);
-    if (!rearm) {
-        app->tick_scheduled = false;
-        app->tick_timing.interval_chain_active = false;
+    finished_us = now_us();
+    if (app->tick_timing.enabled) {
+        app->tick_timing.logical_ticks += logical_ticks;
+        if (logical_ticks > 1)
+            app->tick_timing.catchup_callbacks++;
+        if (logical_ticks > app->tick_timing.max_catchup_ticks)
+            app->tick_timing.max_catchup_ticks = logical_ticks;
+        tick_timing_record(app, callback_started_us, finished_us, deadline_us);
     }
+    if (!rearm)
+        app->tick_timing.interval_chain_active = false;
 }
 
 static bool
