@@ -935,7 +935,7 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
 
     if (app->middle_down && tpsc_engine_needs_ticks(app->engine) &&
         arm_tick_timer(app) != 0)
-        fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\\n");
+        fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\n");
 
     if (app->tick_timing.enabled)
         tick_timing_record(app, callback_started_us, now_us(), deadline_us);
