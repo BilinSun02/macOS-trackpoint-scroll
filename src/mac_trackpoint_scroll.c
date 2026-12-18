@@ -234,7 +234,9 @@ tick_timing_record(struct app *app, uint64_t started,
                 " chain_intervals=%zu hid_gap_us[mean/p95/p99/max]=%0.1f/%" PRIu64
                 "/%" PRIu64 "/%" PRIu64
                 " idle_gap_us[count/mean/p95/max]=%zu/%0.1f/%" PRIu64
-                "/%" PRIu64 "\n",
+                "/%" PRIu64
+                " logical_ticks=%" PRIu64 " catchup_callbacks=%" PRIu64
+                " max_catchup_ticks=%" PRIu32 "\n",
                 (double)elapsed / 1000000.0,
                 stats->count,
                 (double)stats->count * 1000000.0 / (double)elapsed,
