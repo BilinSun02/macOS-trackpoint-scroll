@@ -21,6 +21,10 @@ AGENT_DIR="$HOME/Library/LaunchAgents"
 PLIST="$AGENT_DIR/$LABEL.plist"
 LOG_DIR="$HOME/Library/Logs/macOS-trackpoint-scroll"
 UID_NUM="$(id -u)"
+TIMING_STATS_ARG=""
+if [ "${MACOS_TRACKPOINT_TIMING_STATS:-0}" = "1" ]; then
+    TIMING_STATS_ARG="<string>--timing-stats</string>"
+fi
 
 if [ ! -x "$SOURCE_BIN" ]; then
     echo "error: $SOURCE_BIN is missing; run make first" >&2
@@ -122,6 +126,7 @@ cat >"$PLIST" <<EOF
         <string>--edge-pressure-helper</string>
         <string>--config</string>
         <string>$CONFIG_PATH</string>
+        $TIMING_STATS_ARG
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -147,6 +152,9 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 launchctl kickstart -k "gui/$UID_NUM/$LABEL"
 
 echo "installed and started $LABEL v$VERSION"
+if [ -n "$TIMING_STATS_ARG" ]; then
+    echo "tick timing diagnostics: enabled (5-second summaries in stderr.log)"
+fi
 echo "application: $APP_DIR"
 echo "binary:      $INSTALL_BIN"
 echo "config:      $CONFIG_PATH"
