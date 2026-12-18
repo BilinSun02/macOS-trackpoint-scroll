@@ -1118,10 +1118,7 @@ cleanup(struct app *app)
         IOHIDManagerClose(app->hid_manager, kIOHIDOptionsTypeNone);
         CFRelease(app->hid_manager);
     }
-    if (app->tick_timer) {
-        CFRunLoopTimerInvalidate(app->tick_timer);
-        CFRelease(app->tick_timer);
-    }
+    cancel_tick_timer(app);
     if (app->event_tap_source) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), app->event_tap_source,
                               kCFRunLoopCommonModes);
