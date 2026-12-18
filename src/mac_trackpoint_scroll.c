@@ -25,10 +25,30 @@
 #define DEFAULT_PRODUCT_ID 0x0001
 #define MIDDLE_BUTTON_USAGE 3
 #define TPSC_SCROLL_REWRITE_QUEUE_CAPACITY 2048
+#define TPSC_TICK_TIMING_CAPACITY 4096
+#define TPSC_TICK_TIMING_WINDOW_US 5000000
 
 struct tpsc_scroll_rewrite {
     double horizontal;
     double vertical;
+};
+
+struct tick_timing {
+    uint64_t intervals_us[TPSC_TICK_TIMING_CAPACITY];
+    uint64_t lateness_us[TPSC_TICK_TIMING_CAPACITY];
+    uint64_t callback_us[TPSC_TICK_TIMING_CAPACITY];
+    uint64_t hid_intervals_us[TPSC_TICK_TIMING_CAPACITY];
+    uint64_t idle_gaps_us[TPSC_TICK_TIMING_CAPACITY];
+    size_t count;
+    size_t interval_count;
+    size_t hid_interval_count;
+    size_t idle_gap_count;
+    uint64_t window_start_us;
+    uint64_t last_callback_us;
+    uint64_t last_hid_report_us;
+    uint64_t scheduled_deadline_us;
+    bool interval_chain_active;
+    bool enabled;
 };
 
 struct app {
@@ -36,6 +56,7 @@ struct app {
     CFMachPortRef event_tap;
     CFRunLoopSourceRef event_tap_source;
     CFRunLoopTimerRef tick_timer;
+    struct tick_timing tick_timing;
 
     struct tpsc_profile profile;
     struct tpsc_engine *engine;
@@ -73,6 +94,10 @@ static mach_timebase_info_data_t g_timebase;
 static void scroll_rewrite_clear(struct app *app);
 static int arm_tick_timer(struct app *app);
 static void cancel_tick_timer(struct app *app);
+static void tick_timing_reset(struct app *app, uint64_t now);
+static void tick_timing_record(struct app *app, uint64_t started,
+                               uint64_t finished, uint64_t deadline);
+static void tick_timing_record_hid(struct app *app, uint64_t report_time);
 
 static uint64_t
 mach_ticks_to_us(uint64_t ticks)
@@ -86,6 +111,171 @@ static uint64_t
 now_us(void)
 {
     return mach_ticks_to_us(mach_absolute_time());
+}
+
+
+static int
+compare_u64(const void *left, const void *right)
+{
+    uint64_t a = *(const uint64_t *)left;
+    uint64_t b = *(const uint64_t *)right;
+
+    return (a > b) - (a < b);
+}
+
+static uint64_t
+timing_percentile(const uint64_t *values, size_t count, unsigned percentile)
+{
+    size_t index;
+
+    if (count == 0)
+        return 0;
+    index = ((count * percentile) + 99) / 100;
+    if (index == 0)
+        index = 1;
+    if (index > count)
+        index = count;
+    return values[index - 1];
+}
+
+static void
+tick_timing_reset(struct app *app, uint64_t now)
+{
+    struct tick_timing *stats = &app->tick_timing;
+
+    if (!stats->enabled)
+        return;
+    stats->count = 0;
+    stats->interval_count = 0;
+    stats->hid_interval_count = 0;
+    stats->idle_gap_count = 0;
+    stats->window_start_us = now;
+    stats->last_callback_us = 0;
+    stats->last_hid_report_us = 0;
+    stats->scheduled_deadline_us = 0;
+    stats->interval_chain_active = false;
+}
+
+static void
+tick_timing_record(struct app *app, uint64_t started,
+                   uint64_t finished, uint64_t deadline)
+{
+    struct tick_timing *stats = &app->tick_timing;
+    uint64_t interval = 0;
+    uint64_t lateness = started > deadline ? started - deadline : 0;
+    uint64_t duration = finished - started;
+    uint64_t elapsed;
+
+    if (!stats->enabled)
+        return;
+
+    if (stats->interval_chain_active && stats->last_callback_us != 0 &&
+        stats->interval_count < TPSC_TICK_TIMING_CAPACITY) {
+        interval = started - stats->last_callback_us;
+        stats->intervals_us[stats->interval_count++] = interval;
+    }
+    if (stats->interval_chain_active)
+        stats->last_callback_us = started;
+
+    if (stats->count < TPSC_TICK_TIMING_CAPACITY) {
+        size_t i = stats->count++;
+        stats->lateness_us[i] = lateness;
+        stats->callback_us[i] = duration;
+    }
+
+    elapsed = finished - stats->window_start_us;
+    if (elapsed < TPSC_TICK_TIMING_WINDOW_US || stats->count == 0)
+        return;
+
+    qsort(stats->intervals_us, stats->interval_count,
+          sizeof(stats->intervals_us[0]), compare_u64);
+    qsort(stats->hid_intervals_us, stats->hid_interval_count,
+          sizeof(stats->hid_intervals_us[0]), compare_u64);
+    qsort(stats->idle_gaps_us, stats->idle_gap_count,
+          sizeof(stats->idle_gaps_us[0]), compare_u64);
+    qsort(stats->lateness_us, stats->count,
+          sizeof(stats->lateness_us[0]), compare_u64);
+    qsort(stats->callback_us, stats->count,
+          sizeof(stats->callback_us[0]), compare_u64);
+
+    {
+        uint64_t interval_sum = 0;
+        uint64_t callback_sum = 0;
+        uint64_t hid_interval_sum = 0;
+        uint64_t idle_gap_sum = 0;
+        size_t i;
+
+        for (i = 0; i < stats->interval_count; i++)
+            interval_sum += stats->intervals_us[i];
+        for (i = 0; i < stats->count; i++)
+            callback_sum += stats->callback_us[i];
+        for (i = 0; i < stats->hid_interval_count; i++)
+            hid_interval_sum += stats->hid_intervals_us[i];
+        for (i = 0; i < stats->idle_gap_count; i++)
+            idle_gap_sum += stats->idle_gaps_us[i];
+
+        fprintf(stderr,
+                "trackpoint: tick timing (%0.1fs): ticks=%zu rate=%0.1f/s "
+                "interval_us[mean/p50/p95/p99/max]=%0.1f/%" PRIu64
+                "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                " late_us[p95/p99/max]=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                " callback_us[mean/p95/p99/max]=%0.1f/%" PRIu64
+                "/%" PRIu64 "/%" PRIu64
+                " chain_intervals=%zu hid_gap_us[mean/p95/p99/max]=%0.1f/%" PRIu64
+                "/%" PRIu64 "/%" PRIu64
+                " idle_gap_us[count/mean/p95/max]=%zu/%0.1f/%" PRIu64
+                "/%" PRIu64 "\n",
+                (double)elapsed / 1000000.0,
+                stats->count,
+                (double)stats->count * 1000000.0 / (double)elapsed,
+                stats->interval_count ? (double)interval_sum / (double)stats->interval_count : 0.0,
+                timing_percentile(stats->intervals_us, stats->interval_count, 50),
+                timing_percentile(stats->intervals_us, stats->interval_count, 95),
+                timing_percentile(stats->intervals_us, stats->interval_count, 99),
+                stats->interval_count ? stats->intervals_us[stats->interval_count - 1] : 0,
+                timing_percentile(stats->lateness_us, stats->count, 95),
+                timing_percentile(stats->lateness_us, stats->count, 99),
+                stats->lateness_us[stats->count - 1],
+                (double)callback_sum / (double)stats->count,
+                timing_percentile(stats->callback_us, stats->count, 95),
+                timing_percentile(stats->callback_us, stats->count, 99),
+                stats->callback_us[stats->count - 1],
+                stats->interval_count,
+                stats->hid_interval_count
+                    ? (double)hid_interval_sum / (double)stats->hid_interval_count : 0.0,
+                timing_percentile(stats->hid_intervals_us, stats->hid_interval_count, 95),
+                timing_percentile(stats->hid_intervals_us, stats->hid_interval_count, 99),
+                stats->hid_interval_count
+                    ? stats->hid_intervals_us[stats->hid_interval_count - 1] : 0,
+                stats->idle_gap_count,
+                stats->idle_gap_count
+                    ? (double)idle_gap_sum / (double)stats->idle_gap_count : 0.0,
+                timing_percentile(stats->idle_gaps_us, stats->idle_gap_count, 95),
+                stats->idle_gap_count
+                    ? stats->idle_gaps_us[stats->idle_gap_count - 1] : 0);
+    }
+
+    stats->count = 0;
+    stats->interval_count = 0;
+    stats->hid_interval_count = 0;
+    stats->idle_gap_count = 0;
+    stats->window_start_us = finished;
+}
+
+
+static void
+tick_timing_record_hid(struct app *app, uint64_t report_time)
+{
+    struct tick_timing *stats = &app->tick_timing;
+
+    if (!stats->enabled)
+        return;
+    if (stats->last_hid_report_us != 0 &&
+        stats->hid_interval_count < TPSC_TICK_TIMING_CAPACITY) {
+        stats->hid_intervals_us[stats->hid_interval_count++] =
+            report_time - stats->last_hid_report_us;
+    }
+    stats->last_hid_report_us = report_time;
 }
 
 static bool
@@ -223,6 +413,7 @@ usage(const char *argv0)
             "  --seize                 exclusively claim the HID device\n"
             "  --edge-pressure-helper  route seized pointer/buttons/scroll through virtual HID\n"
             "  --verbose               print device/gesture diagnostics\n"
+            "  --timing-stats          report active tick cadence/jitter every 5 seconds\n"
             "  --request-permissions   explicitly register/request macOS privacy grants once\n"
             "  --help                  show this text\n",
             argv0);
@@ -280,6 +471,8 @@ parse_args(struct app *app, int argc, char **argv)
             exit(0);
         } else if (strcmp(argv[i], "--verbose") == 0) {
             app->verbose = true;
+        } else if (strcmp(argv[i], "--timing-stats") == 0) {
+            app->tick_timing.enabled = true;
         } else if (strcmp(argv[i], "--seize") == 0) {
             app->seize = true;
         } else if (strcmp(argv[i], "--edge-pressure-helper") == 0) {
@@ -626,6 +819,8 @@ middle_transition(struct app *app, bool down, uint64_t time_us)
         return;
 
     app->middle_down = down;
+    if (down)
+        tick_timing_reset(app, time_us);
     app->point_remainder_x = 0.0;
     app->point_remainder_y = 0.0;
     scroll_rewrite_clear(app);
@@ -718,6 +913,7 @@ handle_motion(struct app *app, uint32_t usage, int64_t value, uint64_t time_us)
     else
         return;
 
+    tick_timing_record_hid(app, time_us);
     status = tpsc_engine_feed(app->engine, time_us, delta);
     if (status != TPSC_OK) {
         fprintf(stderr, "trackpoint: core feed failed: %d\n", status);
@@ -765,7 +961,9 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
 {
     struct app *app = context;
     struct tpsc_vec output;
+    uint64_t callback_started_us = now_us();
     uint64_t time_us;
+    uint64_t deadline_us = app->tick_timing.scheduled_deadline_us;
     int status;
 
     /* This timer is one-shot; clear its ownership before processing. */
@@ -773,13 +971,16 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
     CFRunLoopTimerInvalidate(timer);
     CFRelease(timer);
 
-    if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine))
+    if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine)) {
+        app->tick_timing.interval_chain_active = false;
         return;
+    }
 
     time_us = now_us();
     status = tpsc_engine_tick(app->engine, time_us, &output);
     if (status != TPSC_OK) {
         fprintf(stderr, "trackpoint: core tick failed: %d\n", status);
+        app->tick_timing.interval_chain_active = false;
         return;
     }
 
@@ -793,9 +994,18 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
                     horizontal, vertical);
     }
 
-    if (app->middle_down && tpsc_engine_needs_ticks(app->engine) &&
-        arm_tick_timer(app) != 0)
-        fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\n");
+    {
+        bool rearm = app->middle_down && tpsc_engine_needs_ticks(app->engine);
+        if (rearm && arm_tick_timer(app) != 0) {
+            fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\n");
+            rearm = false;
+        }
+
+        if (app->tick_timing.enabled)
+            tick_timing_record(app, callback_started_us, now_us(), deadline_us);
+        if (!rearm)
+            app->tick_timing.interval_chain_active = false;
+    }
 }
 
 static bool
@@ -973,12 +1183,26 @@ arm_tick_timer(struct app *app)
         return 0;
 
     interval = (double)tpsc_engine_tick_us(app->engine) / 1000000.0;
+    if (app->tick_timing.enabled && !app->tick_timing.interval_chain_active) {
+        uint64_t activation_us = now_us();
+        if (app->tick_timing.last_callback_us != 0 &&
+            app->tick_timing.idle_gap_count < TPSC_TICK_TIMING_CAPACITY)
+            app->tick_timing.idle_gaps_us[app->tick_timing.idle_gap_count++] =
+                activation_us - app->tick_timing.last_callback_us;
+        app->tick_timing.last_callback_us = 0;
+    }
+    app->tick_timing.interval_chain_active = true;
+    app->tick_timing.scheduled_deadline_us =
+        now_us() + (uint64_t)tpsc_engine_tick_us(app->engine);
     app->tick_timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
                                            CFAbsoluteTimeGetCurrent() + interval,
                                            0.0, 0, 0,
                                            tick_callback, &context);
-    if (!app->tick_timer)
+    if (!app->tick_timer) {
+        app->tick_timing.scheduled_deadline_us = 0;
+        app->tick_timing.interval_chain_active = false;
         return -1;
+    }
 
     CFRunLoopAddTimer(CFRunLoopGetMain(), app->tick_timer,
                       kCFRunLoopCommonModes);
@@ -991,6 +1215,7 @@ cancel_tick_timer(struct app *app)
     if (!app->tick_timer)
         return;
 
+    app->tick_timing.interval_chain_active = false;
     CFRunLoopTimerInvalidate(app->tick_timer);
     CFRelease(app->tick_timer);
     app->tick_timer = NULL;
