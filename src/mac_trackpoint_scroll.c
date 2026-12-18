@@ -986,7 +986,7 @@ tick_callback(void *context)
     time_us = now_us();
     status = tpsc_engine_tick(app->engine, time_us, &output);
     if (status != TPSC_OK) {
-        fprintf(stderr, "trackpoint: core tick failed: %d\\n", status);
+        fprintf(stderr, "trackpoint: core tick failed: %d\n", status);
         app->tick_timing.interval_chain_active = false;
         return;
     }
@@ -997,7 +997,7 @@ tick_callback(void *context)
 
         post_scroll(app, vertical, horizontal);
         if (app->verbose)
-            fprintf(stderr, "trackpoint: scroll x=%g y=%g\\n",
+            fprintf(stderr, "trackpoint: scroll x=%g y=%g\n",
                     horizontal, vertical);
     }
 
@@ -1016,7 +1016,7 @@ tick_callback(void *context)
             app->next_tick_deadline_us += missed * interval_us;
         }
         if (schedule_tick_deadline(app) != 0) {
-            fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\\n");
+            fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\n");
             rearm = false;
         }
     }
