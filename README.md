@@ -269,6 +269,27 @@ macOS scroll units are not identical to libinput scroll units, so `scroll_scale`
 
 The carrier/rewrite step is intentional. Conventional VHID wheel reports were measured one-for-one at the CoreGraphics tap, but identical unit reports were expanded by macOS into strongly rate-dependent point deltas (up to roughly 95 pixels in the observed test). Rewriting those events with the core output removes that OS-level wheel acceleration while retaining a hardware-origin scroll event that macOS accepts.
 
+## Logical-tick catch-up experiment
+
+The `experiment/catch-up-logical-ticks` branch retains the on-demand,
+absolute-deadline GCD timer but changes what happens when macOS delivers a
+callback late. Every elapsed logical engine deadline is processed with one
+`tpsc_engine_tick()` call, so the reconstruction ring advances by the
+intended number of 2 ms slots rather than silently extending contribution
+lifetimes. Outputs from those due ticks are summed and emitted as one scroll
+event, avoiding a burst of individually posted events.
+
+The opt-in five-second timing summary distinguishes scheduler callbacks from
+logical engine ticks and reports `logical_ticks`, `catchup_callbacks`, and
+`max_catchup_ticks`. A callback with more than one logical tick indicates
+that macOS delayed timer delivery and the engine had to catch up.
+
+This is a diagnostic experiment, not a proven final fix. It tests whether
+preserving logical engine time restores the subjective smoothness reported
+with the baseline while retaining on-demand idle behavior. The aggregated
+scroll event can be larger after a delayed callback, so real-device testing
+is required to judge the tradeoff.
+
 ## Absolute-deadline scheduler experiment
 
 The `experiment/absolute-deadline-tick-scheduler` branch uses a one-shot
