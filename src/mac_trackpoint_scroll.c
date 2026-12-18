@@ -932,11 +932,11 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
                     horizontal, vertical);
     }
 
-    tick_timing_record(app, callback_started_us, now_us(), deadline_us);
-
     if (app->middle_down && tpsc_engine_needs_ticks(app->engine) &&
         arm_tick_timer(app) != 0)
-        fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\n");
+        fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\\n");
+
+    tick_timing_record(app, callback_started_us, now_us(), deadline_us);
 }
 
 static bool
