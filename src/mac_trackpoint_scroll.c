@@ -5,6 +5,7 @@
 #include <IOKit/hid/IOHIDManager.h>
 #include <IOKit/hid/IOHIDUsageTables.h>
 #include <mach/mach_time.h>
+#include <dispatch/dispatch.h>
 
 #include <errno.h>
 #include <inttypes.h>
@@ -55,7 +56,9 @@ struct app {
     IOHIDManagerRef hid_manager;
     CFMachPortRef event_tap;
     CFRunLoopSourceRef event_tap_source;
-    CFRunLoopTimerRef tick_timer;
+    dispatch_source_t tick_source;
+    bool tick_scheduled;
+    uint64_t next_tick_deadline_us;
     struct tick_timing tick_timing;
 
     struct tpsc_profile profile;
@@ -93,6 +96,7 @@ static mach_timebase_info_data_t g_timebase;
 
 static void scroll_rewrite_clear(struct app *app);
 static int arm_tick_timer(struct app *app);
+static int schedule_tick_deadline(struct app *app);
 static void cancel_tick_timer(struct app *app);
 static void tick_timing_reset(struct app *app, uint64_t now);
 static void tick_timing_record(struct app *app, uint64_t started,
@@ -957,19 +961,22 @@ input_value(void *context, IOReturn result, void *sender, IOHIDValueRef value)
 }
 
 static void
-tick_callback(CFRunLoopTimerRef timer, void *context)
+tick_callback(void *context)
 {
     struct app *app = context;
     struct tpsc_vec output;
     uint64_t callback_started_us = now_us();
+    uint64_t deadline_us = app->next_tick_deadline_us;
     uint64_t time_us;
-    uint64_t deadline_us = app->tick_timing.scheduled_deadline_us;
+    uint64_t finished_us;
+    uint64_t interval_us = (uint64_t)tpsc_engine_tick_us(app->engine);
+    bool rearm;
     int status;
 
-    /* This timer is one-shot; clear its ownership before processing. */
-    app->tick_timer = NULL;
-    CFRunLoopTimerInvalidate(timer);
-    CFRelease(timer);
+    /* Dispatch timer is one-shot; disarm before doing engine work. */
+    app->tick_scheduled = false;
+    dispatch_source_set_timer(app->tick_source, DISPATCH_TIME_FOREVER,
+                              DISPATCH_TIME_FOREVER, 0);
 
     if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine)) {
         app->tick_timing.interval_chain_active = false;
@@ -979,7 +986,7 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
     time_us = now_us();
     status = tpsc_engine_tick(app->engine, time_us, &output);
     if (status != TPSC_OK) {
-        fprintf(stderr, "trackpoint: core tick failed: %d\n", status);
+        fprintf(stderr, "trackpoint: core tick failed: %d\\n", status);
         app->tick_timing.interval_chain_active = false;
         return;
     }
@@ -990,21 +997,35 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
 
         post_scroll(app, vertical, horizontal);
         if (app->verbose)
-            fprintf(stderr, "trackpoint: scroll x=%g y=%g\n",
+            fprintf(stderr, "trackpoint: scroll x=%g y=%g\\n",
                     horizontal, vertical);
     }
 
-    {
-        bool rearm = app->middle_down && tpsc_engine_needs_ticks(app->engine);
-        if (rearm && arm_tick_timer(app) != 0) {
-            fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\n");
+    rearm = app->middle_down && tpsc_engine_needs_ticks(app->engine);
+    if (rearm) {
+        /*
+         * Preserve the original monotonic phase. If processing/scheduling
+         * missed one or more slots, skip those slots rather than firing a
+         * burst of catch-up callbacks.
+         */
+        app->next_tick_deadline_us = deadline_us + interval_us;
+        finished_us = now_us();
+        if (app->next_tick_deadline_us <= finished_us) {
+            uint64_t missed =
+                (finished_us - app->next_tick_deadline_us) / interval_us + 1;
+            app->next_tick_deadline_us += missed * interval_us;
+        }
+        if (schedule_tick_deadline(app) != 0) {
+            fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\\n");
             rearm = false;
         }
+    }
 
-        if (app->tick_timing.enabled)
-            tick_timing_record(app, callback_started_us, now_us(), deadline_us);
-        if (!rearm)
-            app->tick_timing.interval_chain_active = false;
+    if (app->tick_timing.enabled)
+        tick_timing_record(app, callback_started_us, now_us(), deadline_us);
+    if (!rearm) {
+        app->tick_scheduled = false;
+        app->tick_timing.interval_chain_active = false;
     }
 }
 
@@ -1173,16 +1194,47 @@ setup_event_tap(struct app *app)
 }
 
 static int
+schedule_tick_deadline(struct app *app)
+{
+    uint64_t now = now_us();
+    uint64_t delta_us;
+    dispatch_time_t deadline;
+
+    if (!app->tick_source || app->tick_scheduled)
+        return app->tick_source ? 0 : -1;
+
+    delta_us = app->next_tick_deadline_us > now
+                   ? app->next_tick_deadline_us - now
+                   : 0;
+    deadline = dispatch_time(DISPATCH_TIME_NOW,
+                             (int64_t)(delta_us * NSEC_PER_USEC));
+    dispatch_source_set_timer(app->tick_source, deadline,
+                              DISPATCH_TIME_FOREVER, 0);
+    app->tick_scheduled = true;
+    return 0;
+}
+
+static int
 arm_tick_timer(struct app *app)
 {
-    CFRunLoopTimerContext context = {0, app, NULL, NULL, NULL};
-    double interval;
+    uint64_t interval_us;
 
-    if (app->tick_timer || !app->middle_down ||
+    if (app->tick_scheduled || !app->middle_down ||
         !tpsc_engine_needs_ticks(app->engine))
         return 0;
 
-    interval = (double)tpsc_engine_tick_us(app->engine) / 1000000.0;
+    if (!app->tick_source) {
+        app->tick_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,
+                                                   0, 0,
+                                                   dispatch_get_main_queue());
+        if (!app->tick_source)
+            return -1;
+        dispatch_source_set_event_handler_f(app->tick_source,
+                                            tick_callback, app);
+        dispatch_resume(app->tick_source);
+    }
+
+    interval_us = (uint64_t)tpsc_engine_tick_us(app->engine);
     if (app->tick_timing.enabled && !app->tick_timing.interval_chain_active) {
         uint64_t activation_us = now_us();
         if (app->tick_timing.last_callback_us != 0 &&
@@ -1191,34 +1243,21 @@ arm_tick_timer(struct app *app)
                 activation_us - app->tick_timing.last_callback_us;
         app->tick_timing.last_callback_us = 0;
     }
-    app->tick_timing.interval_chain_active = true;
-    app->tick_timing.scheduled_deadline_us =
-        now_us() + (uint64_t)tpsc_engine_tick_us(app->engine);
-    app->tick_timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
-                                           CFAbsoluteTimeGetCurrent() + interval,
-                                           0.0, 0, 0,
-                                           tick_callback, &context);
-    if (!app->tick_timer) {
-        app->tick_timing.scheduled_deadline_us = 0;
-        app->tick_timing.interval_chain_active = false;
-        return -1;
-    }
 
-    CFRunLoopAddTimer(CFRunLoopGetMain(), app->tick_timer,
-                      kCFRunLoopCommonModes);
-    return 0;
+    app->tick_timing.interval_chain_active = true;
+    app->next_tick_deadline_us = now_us() + interval_us;
+    return schedule_tick_deadline(app);
 }
 
 static void
 cancel_tick_timer(struct app *app)
 {
-    if (!app->tick_timer)
-        return;
-
     app->tick_timing.interval_chain_active = false;
-    CFRunLoopTimerInvalidate(app->tick_timer);
-    CFRelease(app->tick_timer);
-    app->tick_timer = NULL;
+    app->tick_scheduled = false;
+    app->next_tick_deadline_us = 0;
+    if (app->tick_source)
+        dispatch_source_set_timer(app->tick_source, DISPATCH_TIME_FOREVER,
+                                  DISPATCH_TIME_FOREVER, 0);
 }
 
 static int
