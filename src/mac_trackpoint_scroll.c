@@ -71,6 +71,8 @@ struct app {
 static mach_timebase_info_data_t g_timebase;
 
 static void scroll_rewrite_clear(struct app *app);
+static int arm_tick_timer(struct app *app);
+static void cancel_tick_timer(struct app *app);
 
 static uint64_t
 mach_ticks_to_us(uint64_t ticks)
@@ -391,6 +393,7 @@ device_removed(void *context, IOReturn result, void *sender,
     (void)device;
 
     app->target_present = false;
+    cancel_tick_timer(app);
     if (app->edge_pressure_helper &&
         (app->middle_down || app->left_down || app->right_down))
         (void)tpsc_edge_pressure_post_state(0, 0, 0);
@@ -630,6 +633,7 @@ middle_transition(struct app *app, bool down, uint64_t time_us)
         app->have_scroll_anchor = current_cursor_position(&app->scroll_anchor);
         status = tpsc_engine_begin(app->engine, time_us);
     } else {
+        cancel_tick_timer(app);
         app->have_scroll_anchor = false;
         status = tpsc_engine_end(app->engine, time_us);
     }
@@ -715,11 +719,15 @@ handle_motion(struct app *app, uint32_t usage, int64_t value, uint64_t time_us)
         return;
 
     status = tpsc_engine_feed(app->engine, time_us, delta);
-    if (status != TPSC_OK)
+    if (status != TPSC_OK) {
         fprintf(stderr, "trackpoint: core feed failed: %d\n", status);
-    else if (app->verbose)
-        fprintf(stderr, "trackpoint: raw %c=%" PRId64 " at %" PRIu64 " us\n",
-                usage == kHIDUsage_GD_X ? 'x' : 'y', value, time_us);
+    } else {
+        if (arm_tick_timer(app) != 0)
+            fprintf(stderr, "trackpoint: cannot arm scroll tick timer\n");
+        if (app->verbose)
+            fprintf(stderr, "trackpoint: raw %c=%" PRId64 " at %" PRIu64 " us\n",
+                    usage == kHIDUsage_GD_X ? 'x' : 'y', value, time_us);
+    }
 }
 
 static void
@@ -760,7 +768,10 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
     uint64_t time_us;
     int status;
 
-    (void)timer;
+    /* This timer is one-shot; clear its ownership before processing. */
+    app->tick_timer = NULL;
+    CFRunLoopTimerInvalidate(timer);
+    CFRelease(timer);
 
     if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine))
         return;
@@ -781,6 +792,10 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
             fprintf(stderr, "trackpoint: scroll x=%g y=%g\n",
                     horizontal, vertical);
     }
+
+    if (app->middle_down && tpsc_engine_needs_ticks(app->engine) &&
+        arm_tick_timer(app) != 0)
+        fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\n");
 }
 
 static bool
@@ -948,14 +963,19 @@ setup_event_tap(struct app *app)
 }
 
 static int
-setup_tick_timer(struct app *app)
+arm_tick_timer(struct app *app)
 {
     CFRunLoopTimerContext context = {0, app, NULL, NULL, NULL};
-    double interval = (double)tpsc_engine_tick_us(app->engine) / 1000000.0;
+    double interval;
 
+    if (app->tick_timer || !app->middle_down ||
+        !tpsc_engine_needs_ticks(app->engine))
+        return 0;
+
+    interval = (double)tpsc_engine_tick_us(app->engine) / 1000000.0;
     app->tick_timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
                                            CFAbsoluteTimeGetCurrent() + interval,
-                                           interval, 0, 0,
+                                           0.0, 0, 0,
                                            tick_callback, &context);
     if (!app->tick_timer)
         return -1;
@@ -963,6 +983,17 @@ setup_tick_timer(struct app *app)
     CFRunLoopAddTimer(CFRunLoopGetMain(), app->tick_timer,
                       kCFRunLoopCommonModes);
     return 0;
+}
+
+static void
+cancel_tick_timer(struct app *app)
+{
+    if (!app->tick_timer)
+        return;
+
+    CFRunLoopTimerInvalidate(app->tick_timer);
+    CFRelease(app->tick_timer);
+    app->tick_timer = NULL;
 }
 
 static int
@@ -1190,10 +1221,6 @@ main(int argc, char **argv)
                     "retry until authorization is repaired.\n");
             return 0;
         }
-        return 1;
-    }
-    if (setup_tick_timer(&app) != 0) {
-        cleanup(&app);
         return 1;
     }
     setup_status = setup_hid(&app);
