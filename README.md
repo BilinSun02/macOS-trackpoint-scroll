@@ -282,9 +282,15 @@ The installer adds `--timing-stats` to the LaunchAgent arguments. Every five
 seconds of active middle-button scrolling, the daemon emits a summary to
 `~/Library/Logs/macOS-trackpoint-scroll/stderr.log` containing:
 
-- actual tick rate and inter-callback interval mean, p50, p95, p99, and maximum;
+- actual tick rate and inter-callback intervals only within a continuously rearmed timer chain;
 - timer deadline lateness p95, p99, and maximum;
-- callback execution duration mean, p95, p99, and maximum.
+- callback execution duration mean, p95, p99, and maximum;
+- HID motion-report gaps, separately from timer intervals;
+- idle gaps between a drained timer chain and the next timer activation.
+
+Intervals across an idle/drained period are deliberately excluded from the timer
+cadence statistics, so an absence of pending engine work cannot look like a
+scheduler stall.
 
 These diagnostics are disabled by default. They measure the host scheduler and
 callback path; they do not change the core's configured 2 ms logical tick
