@@ -97,6 +97,7 @@ static void cancel_tick_timer(struct app *app);
 static void tick_timing_reset(struct app *app, uint64_t now);
 static void tick_timing_record(struct app *app, uint64_t started,
                                uint64_t finished, uint64_t deadline);
+static void tick_timing_record_hid(struct app *app, uint64_t report_time);
 
 static uint64_t
 mach_ticks_to_us(uint64_t ticks)
@@ -259,6 +260,22 @@ tick_timing_record(struct app *app, uint64_t started,
     stats->hid_interval_count = 0;
     stats->idle_gap_count = 0;
     stats->window_start_us = finished;
+}
+
+
+static void
+tick_timing_record_hid(struct app *app, uint64_t report_time)
+{
+    struct tick_timing *stats = &app->tick_timing;
+
+    if (!stats->enabled)
+        return;
+    if (stats->last_hid_report_us != 0 &&
+        stats->hid_interval_count < TPSC_TICK_TIMING_CAPACITY) {
+        stats->hid_intervals_us[stats->hid_interval_count++] =
+            report_time - stats->last_hid_report_us;
+    }
+    stats->last_hid_report_us = report_time;
 }
 
 static bool
@@ -896,6 +913,7 @@ handle_motion(struct app *app, uint32_t usage, int64_t value, uint64_t time_us)
     else
         return;
 
+    tick_timing_record_hid(app, time_us);
     status = tpsc_engine_feed(app->engine, time_us, delta);
     if (status != TPSC_OK) {
         fprintf(stderr, "trackpoint: core feed failed: %d\n", status);
@@ -953,13 +971,16 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
     CFRunLoopTimerInvalidate(timer);
     CFRelease(timer);
 
-    if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine))
+    if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine)) {
+        app->tick_timing.interval_chain_active = false;
         return;
+    }
 
     time_us = now_us();
     status = tpsc_engine_tick(app->engine, time_us, &output);
     if (status != TPSC_OK) {
-        fprintf(stderr, "trackpoint: core tick failed: %d\n", status);
+        fprintf(stderr, "trackpoint: core tick failed: %d\\n", status);
+        app->tick_timing.interval_chain_active = false;
         return;
     }
 
@@ -973,12 +994,18 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
                     horizontal, vertical);
     }
 
-    if (app->middle_down && tpsc_engine_needs_ticks(app->engine) &&
-        arm_tick_timer(app) != 0)
-        fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\n");
+    {
+        bool rearm = app->middle_down && tpsc_engine_needs_ticks(app->engine);
+        if (rearm && arm_tick_timer(app) != 0) {
+            fprintf(stderr, "trackpoint: cannot rearm scroll tick timer\\n");
+            rearm = false;
+        }
 
-    if (app->tick_timing.enabled)
-        tick_timing_record(app, callback_started_us, now_us(), deadline_us);
+        if (app->tick_timing.enabled)
+            tick_timing_record(app, callback_started_us, now_us(), deadline_us);
+        if (!rearm)
+            app->tick_timing.interval_chain_active = false;
+    }
 }
 
 static bool
@@ -1156,6 +1183,15 @@ arm_tick_timer(struct app *app)
         return 0;
 
     interval = (double)tpsc_engine_tick_us(app->engine) / 1000000.0;
+    if (app->tick_timing.enabled && !app->tick_timing.interval_chain_active) {
+        uint64_t activation_us = now_us();
+        if (app->tick_timing.last_callback_us != 0 &&
+            app->tick_timing.idle_gap_count < TPSC_TICK_TIMING_CAPACITY)
+            app->tick_timing.idle_gaps_us[app->tick_timing.idle_gap_count++] =
+                activation_us - app->tick_timing.last_callback_us;
+        app->tick_timing.last_callback_us = 0;
+    }
+    app->tick_timing.interval_chain_active = true;
     app->tick_timing.scheduled_deadline_us =
         now_us() + (uint64_t)tpsc_engine_tick_us(app->engine);
     app->tick_timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
@@ -1164,6 +1200,7 @@ arm_tick_timer(struct app *app)
                                            tick_callback, &context);
     if (!app->tick_timer) {
         app->tick_timing.scheduled_deadline_us = 0;
+        app->tick_timing.interval_chain_active = false;
         return -1;
     }
 
@@ -1178,6 +1215,7 @@ cancel_tick_timer(struct app *app)
     if (!app->tick_timer)
         return;
 
+    app->tick_timing.interval_chain_active = false;
     CFRunLoopTimerInvalidate(app->tick_timer);
     CFRelease(app->tick_timer);
     app->tick_timer = NULL;
