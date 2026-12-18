@@ -1229,8 +1229,8 @@ arm_tick_timer(struct app *app)
                                                    dispatch_get_main_queue());
         if (!app->tick_source)
             return -1;
-        dispatch_source_set_event_handler_f(app->tick_source,
-                                            tick_callback, app);
+        dispatch_set_context(app->tick_source, app);
+        dispatch_source_set_event_handler_f(app->tick_source, tick_callback);
         dispatch_resume(app->tick_source);
     }
 
