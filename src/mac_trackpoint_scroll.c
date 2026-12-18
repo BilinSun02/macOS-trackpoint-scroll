@@ -1383,6 +1383,13 @@ cleanup(struct app *app)
         CFRelease(app->hid_manager);
     }
     cancel_tick_timer(app);
+    if (app->tick_source) {
+        dispatch_source_cancel(app->tick_source);
+#if !OS_OBJECT_USE_OBJC
+        dispatch_release(app->tick_source);
+#endif
+        app->tick_source = NULL;
+    }
     if (app->event_tap_source) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), app->event_tap_source,
                               kCFRunLoopCommonModes);
