@@ -71,6 +71,8 @@ struct app {
 static mach_timebase_info_data_t g_timebase;
 
 static void scroll_rewrite_clear(struct app *app);
+static int start_tick_timer(struct app *app);
+static void stop_tick_timer(struct app *app);
 
 static uint64_t
 mach_ticks_to_us(uint64_t ticks)
@@ -715,11 +717,16 @@ handle_motion(struct app *app, uint32_t usage, int64_t value, uint64_t time_us)
         return;
 
     status = tpsc_engine_feed(app->engine, time_us, delta);
-    if (status != TPSC_OK)
+    if (status != TPSC_OK) {
         fprintf(stderr, "trackpoint: core feed failed: %d\n", status);
-    else if (app->verbose)
-        fprintf(stderr, "trackpoint: raw %c=%" PRId64 " at %" PRIu64 " us\n",
-                usage == kHIDUsage_GD_X ? 'x' : 'y', value, time_us);
+    } else {
+        if (tpsc_engine_needs_ticks(app->engine) &&
+            start_tick_timer(app) != 0)
+            fprintf(stderr, "trackpoint: cannot start scroll tick timer\n");
+        if (app->verbose)
+            fprintf(stderr, "trackpoint: raw %c=%" PRId64 " at %" PRIu64 " us\n",
+                    usage == kHIDUsage_GD_X ? 'x' : 'y', value, time_us);
+    }
 }
 
 static void
@@ -762,8 +769,10 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
 
     (void)timer;
 
-    if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine))
+    if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine)) {
+        stop_tick_timer(app);
         return;
+    }
 
     time_us = now_us();
     status = tpsc_engine_tick(app->engine, time_us, &output);
@@ -771,6 +780,9 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
         fprintf(stderr, "trackpoint: core tick failed: %d\n", status);
         return;
     }
+
+    if (!tpsc_engine_needs_ticks(app->engine))
+        stop_tick_timer(app);
 
     if (output.x != 0.0 || output.y != 0.0) {
         double horizontal = app->x_sign * output.x * app->scroll_scale;
@@ -948,10 +960,13 @@ setup_event_tap(struct app *app)
 }
 
 static int
-setup_tick_timer(struct app *app)
+start_tick_timer(struct app *app)
 {
     CFRunLoopTimerContext context = {0, app, NULL, NULL, NULL};
     double interval = (double)tpsc_engine_tick_us(app->engine) / 1000000.0;
+
+    if (app->tick_timer)
+        return 0;
 
     app->tick_timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
                                            CFAbsoluteTimeGetCurrent() + interval,
@@ -963,6 +978,17 @@ setup_tick_timer(struct app *app)
     CFRunLoopAddTimer(CFRunLoopGetMain(), app->tick_timer,
                       kCFRunLoopCommonModes);
     return 0;
+}
+
+static void
+stop_tick_timer(struct app *app)
+{
+    if (!app->tick_timer)
+        return;
+
+    CFRunLoopTimerInvalidate(app->tick_timer);
+    CFRelease(app->tick_timer);
+    app->tick_timer = NULL;
 }
 
 static int
@@ -1190,10 +1216,6 @@ main(int argc, char **argv)
                     "retry until authorization is repaired.\n");
             return 0;
         }
-        return 1;
-    }
-    if (setup_tick_timer(&app) != 0) {
-        cleanup(&app);
         return 1;
     }
     setup_status = setup_hid(&app);
