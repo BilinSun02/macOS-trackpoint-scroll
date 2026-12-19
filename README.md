@@ -240,6 +240,25 @@ The pointer path preserves fractional remainder, resets after long idle periods,
 
 The TrackPoint scroll direction is intentionally independent of macOS's system-wide Natural Scrolling setting. CLI options are applied after the config file.
 
+## On-demand repeating Core Foundation timer experiment
+
+The `experiment/main-repeating-timer-on-demand` branch preserves the
+production `main` timer callback and repeating `CFRunLoopTimer` cadence,
+but changes the timer lifecycle:
+
+- No timer is installed at daemon startup.
+- The first middle-button HID motion report that leaves the core engine
+  needing ticks starts one repeating timer at the configured engine interval.
+- The timer remains repeating while the engine needs logical ticks; it is
+  invalidated as soon as the engine drains or middle-button scrolling ends.
+- No per-callback timer recreation, GCD dispatch source, absolute-deadline
+  skipping, or multi-tick catch-up is used.
+
+This experiment isolates timer lifecycle from timer delivery/cadence. It tests
+whether keeping the original repeating CF timer during active scroll work,
+while removing its idle wakeups, preserves the subjective smoothness of
+`main`.
+
 ## Scroll pipeline
 
 During middle-button scrolling:
