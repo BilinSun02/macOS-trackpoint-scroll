@@ -633,6 +633,7 @@ middle_transition(struct app *app, bool down, uint64_t time_us)
         status = tpsc_engine_begin(app->engine, time_us);
     } else {
         app->have_scroll_anchor = false;
+        stop_tick_timer(app);
         status = tpsc_engine_end(app->engine, time_us);
     }
 
@@ -1113,10 +1114,7 @@ cleanup(struct app *app)
         IOHIDManagerClose(app->hid_manager, kIOHIDOptionsTypeNone);
         CFRelease(app->hid_manager);
     }
-    if (app->tick_timer) {
-        CFRunLoopTimerInvalidate(app->tick_timer);
-        CFRelease(app->tick_timer);
-    }
+    stop_tick_timer(app);
     if (app->event_tap_source) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), app->event_tap_source,
                               kCFRunLoopCommonModes);
