@@ -7,13 +7,16 @@
 #include <mach/mach_time.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "config.h"
 #include "edge_pressure_client.h"
@@ -33,6 +36,10 @@ struct tpsc_scroll_rewrite {
 
 struct app {
     IOHIDManagerRef hid_manager;
+    CFFileDescriptorRef scheduler_control_fd;
+    CFRunLoopSourceRef scheduler_control_source;
+    int scheduler_control_pipe[2];
+    bool on_demand_scheduler;
     CFMachPortRef event_tap;
     CFRunLoopSourceRef event_tap_source;
     CFRunLoopTimerRef tick_timer;
@@ -69,8 +76,14 @@ struct app {
 };
 
 static mach_timebase_info_data_t g_timebase;
+static volatile sig_atomic_t g_scheduler_control_write_fd = -1;
 
 static void scroll_rewrite_clear(struct app *app);
+static int start_tick_timer(struct app *app);
+static void stop_tick_timer(struct app *app);
+static void scheduler_control_callback(CFFileDescriptorRef fd,
+                                       CFOptionFlags call_back_types,
+                                       void *context);
 
 static uint64_t
 mach_ticks_to_us(uint64_t ticks)
@@ -631,6 +644,8 @@ middle_transition(struct app *app, bool down, uint64_t time_us)
         status = tpsc_engine_begin(app->engine, time_us);
     } else {
         app->have_scroll_anchor = false;
+        if (app->on_demand_scheduler)
+            stop_tick_timer(app);
         status = tpsc_engine_end(app->engine, time_us);
     }
 
@@ -715,11 +730,17 @@ handle_motion(struct app *app, uint32_t usage, int64_t value, uint64_t time_us)
         return;
 
     status = tpsc_engine_feed(app->engine, time_us, delta);
-    if (status != TPSC_OK)
+    if (status != TPSC_OK) {
         fprintf(stderr, "trackpoint: core feed failed: %d\n", status);
-    else if (app->verbose)
-        fprintf(stderr, "trackpoint: raw %c=%" PRId64 " at %" PRIu64 " us\n",
-                usage == kHIDUsage_GD_X ? 'x' : 'y', value, time_us);
+    } else {
+        if (app->on_demand_scheduler &&
+            tpsc_engine_needs_ticks(app->engine) &&
+            start_tick_timer(app) != 0)
+            fprintf(stderr, "trackpoint: cannot start scroll tick timer\n");
+        if (app->verbose)
+            fprintf(stderr, "trackpoint: raw %c=%" PRId64 " at %" PRIu64 " us\n",
+                    usage == kHIDUsage_GD_X ? 'x' : 'y', value, time_us);
+    }
 }
 
 static void
@@ -762,8 +783,11 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
 
     (void)timer;
 
-    if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine))
+    if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine)) {
+        if (app->on_demand_scheduler)
+            stop_tick_timer(app);
         return;
+    }
 
     time_us = now_us();
     status = tpsc_engine_tick(app->engine, time_us, &output);
@@ -771,6 +795,10 @@ tick_callback(CFRunLoopTimerRef timer, void *context)
         fprintf(stderr, "trackpoint: core tick failed: %d\n", status);
         return;
     }
+
+    if (app->on_demand_scheduler &&
+        !tpsc_engine_needs_ticks(app->engine))
+        stop_tick_timer(app);
 
     if (output.x != 0.0 || output.y != 0.0) {
         double horizontal = app->x_sign * output.x * app->scroll_scale;
@@ -948,10 +976,13 @@ setup_event_tap(struct app *app)
 }
 
 static int
-setup_tick_timer(struct app *app)
+start_tick_timer(struct app *app)
 {
     CFRunLoopTimerContext context = {0, app, NULL, NULL, NULL};
     double interval = (double)tpsc_engine_tick_us(app->engine) / 1000000.0;
+
+    if (app->tick_timer)
+        return 0;
 
     app->tick_timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
                                            CFAbsoluteTimeGetCurrent() + interval,
@@ -962,6 +993,107 @@ setup_tick_timer(struct app *app)
 
     CFRunLoopAddTimer(CFRunLoopGetMain(), app->tick_timer,
                       kCFRunLoopCommonModes);
+    return 0;
+}
+
+static void
+stop_tick_timer(struct app *app)
+{
+    if (!app->tick_timer)
+        return;
+
+    CFRunLoopTimerInvalidate(app->tick_timer);
+    CFRelease(app->tick_timer);
+    app->tick_timer = NULL;
+}
+
+static int
+setup_tick_timer(struct app *app)
+{
+    return start_tick_timer(app);
+}
+
+static void
+set_scheduler_mode(struct app *app, bool on_demand)
+{
+    if (app->on_demand_scheduler == on_demand)
+        return;
+
+    app->on_demand_scheduler = on_demand;
+    if (on_demand) {
+        if (!app->middle_down || !tpsc_engine_needs_ticks(app->engine))
+            stop_tick_timer(app);
+    } else if (start_tick_timer(app) != 0) {
+        fprintf(stderr, "trackpoint: cannot restore repeating timer\n");
+    }
+}
+
+static void
+scheduler_signal_handler(int signal_number)
+{
+    const unsigned char byte = 1;
+    int fd = (int)g_scheduler_control_write_fd;
+    (void)signal_number;
+    if (fd >= 0)
+        (void)write(fd, &byte, sizeof(byte));
+}
+
+static void
+scheduler_control_callback(CFFileDescriptorRef fd,
+                           CFOptionFlags call_back_types, void *context)
+{
+    struct app *app = context;
+    unsigned char buffer[64];
+    ssize_t count;
+
+    (void)call_back_types;
+    while ((count = read(CFFileDescriptorGetNativeDescriptor(fd),
+                         buffer, sizeof(buffer))) > 0)
+        ;
+
+    set_scheduler_mode(app, !app->on_demand_scheduler);
+    CFFileDescriptorEnableCallBacks(fd, kCFFileDescriptorReadCallBack);
+}
+
+static int
+setup_scheduler_control(struct app *app)
+{
+    struct sigaction action;
+    CFFileDescriptorContext context = {0, app, NULL, NULL, NULL};
+    int flags;
+
+    app->scheduler_control_pipe[0] = -1;
+    app->scheduler_control_pipe[1] = -1;
+    if (pipe(app->scheduler_control_pipe) != 0)
+        return -1;
+
+    flags = fcntl(app->scheduler_control_pipe[0], F_GETFL, 0);
+    if (flags < 0 ||
+        fcntl(app->scheduler_control_pipe[0], F_SETFL, flags | O_NONBLOCK) < 0)
+        return -1;
+
+    g_scheduler_control_write_fd = app->scheduler_control_pipe[1];
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = scheduler_signal_handler;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, NULL) != 0)
+        return -1;
+
+    app->scheduler_control_fd = CFFileDescriptorCreate(
+        kCFAllocatorDefault, app->scheduler_control_pipe[0], true,
+        scheduler_control_callback, &context);
+    if (!app->scheduler_control_fd)
+        return -1;
+
+    app->scheduler_control_source = CFFileDescriptorCreateRunLoopSource(
+        kCFAllocatorDefault, app->scheduler_control_fd, 0);
+    if (!app->scheduler_control_source)
+        return -1;
+
+    CFRunLoopAddSource(CFRunLoopGetMain(), app->scheduler_control_source,
+                       kCFRunLoopCommonModes);
+    CFFileDescriptorEnableCallBacks(app->scheduler_control_fd,
+                                    kCFFileDescriptorReadCallBack);
     return 0;
 }
 
@@ -1087,10 +1219,20 @@ cleanup(struct app *app)
         IOHIDManagerClose(app->hid_manager, kIOHIDOptionsTypeNone);
         CFRelease(app->hid_manager);
     }
-    if (app->tick_timer) {
-        CFRunLoopTimerInvalidate(app->tick_timer);
-        CFRelease(app->tick_timer);
+    stop_tick_timer(app);
+    if (app->scheduler_control_source) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(),
+                              app->scheduler_control_source,
+                              kCFRunLoopCommonModes);
+        CFRelease(app->scheduler_control_source);
     }
+    if (app->scheduler_control_fd) {
+        g_scheduler_control_write_fd = -1;
+        CFFileDescriptorInvalidate(app->scheduler_control_fd);
+        CFRelease(app->scheduler_control_fd);
+    }
+    if (app->scheduler_control_pipe[1] >= 0)
+        close(app->scheduler_control_pipe[1]);
     if (app->event_tap_source) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), app->event_tap_source,
                               kCFRunLoopCommonModes);
@@ -1192,6 +1334,7 @@ main(int argc, char **argv)
         }
         return 1;
     }
+    app.on_demand_scheduler = false;
     if (setup_tick_timer(&app) != 0) {
         cleanup(&app);
         return 1;
@@ -1207,6 +1350,12 @@ main(int argc, char **argv)
                     "retry until authorization is repaired.\n");
             return 0;
         }
+        return 1;
+    }
+
+    if (setup_scheduler_control(&app) != 0) {
+        fprintf(stderr, "trackpoint: cannot initialize A/B scheduler control\n");
+        cleanup(&app);
         return 1;
     }
 
