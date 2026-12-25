@@ -240,6 +240,48 @@ The pointer path preserves fractional remainder, resets after long idle periods,
 
 The TrackPoint scroll direction is intentionally independent of macOS's system-wide Natural Scrolling setting. CLI options are applied after the config file.
 
+## In-process scheduler A/B experiment
+
+The `experiment/in-process-scheduler-ab` branch packages two scheduler
+policies into one running executable:
+
+- **Main:** the original repeating `CFRunLoopTimer`, created at startup and
+  left running while the daemon is idle.
+- **On-demand:** the same repeating timer is created when middle-button motion
+  causes the engine to need ticks, then invalidated when the gesture ends or
+  the engine drains.
+
+Both policies share the same process, HID manager/device seize, event tap,
+core engine instance, configuration, and privileged helper. Switching policy
+does not restart the LaunchAgent, reconnect the HID device, recreate the core
+engine, or change privacy permissions. A switch is requested by sending
+`SIGUSR1` to the running `macOS-trackpoint-scroll` process; the signal
+handler writes to a pipe and the main CFRunLoop performs the actual transition.
+
+Build and install this branch once using the normal source installation
+instructions. The daemon starts in **Main** mode. Then run:
+
+```sh
+bash scripts/trackpoint-ab-session.sh
+```
+
+The interactive runner randomizes the A/B mapping independently each round,
+allows unlimited A/B switches, and records a winner or tie only when the user
+finishes comparing. It writes one consolidated answer file to the Desktop
+and restores Main mode at session exit. Switching only sends a signal to the
+existing process; no compilation, bundle exchange, or service reload occurs.
+
+For a manual one-way toggle while the A/B build is running:
+
+```sh
+pkill -USR1 -x macOS-trackpoint-scroll
+```
+
+This is an experimental diagnostic build. The two timer policies intentionally
+share the same engine and input/event pipeline so the comparison isolates
+scheduler lifecycle. It has not yet been compiled or validated on macOS; test
+device behavior and timer transitions before relying on it.
+
 ## Scroll pipeline
 
 During middle-button scrolling:
