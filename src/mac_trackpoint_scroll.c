@@ -1047,11 +1047,14 @@ scheduler_control_callback(CFFileDescriptorRef fd,
     ssize_t count;
 
     (void)call_back_types;
-    while ((count = read(CFFileDescriptorGetNativeDescriptor(fd),
-                         buffer, sizeof(buffer))) > 0)
-        ;
-
-    set_scheduler_mode(app, !app->on_demand_scheduler);
+    {
+        size_t pending = 0;
+        while ((count = read(CFFileDescriptorGetNativeDescriptor(fd),
+                             buffer, sizeof(buffer))) > 0)
+            pending += (size_t)count;
+        if (pending & 1u)
+            set_scheduler_mode(app, !app->on_demand_scheduler);
+    }
     CFFileDescriptorEnableCallBacks(fd, kCFFileDescriptorReadCallBack);
 }
 
@@ -1230,6 +1233,8 @@ cleanup(struct app *app)
         g_scheduler_control_write_fd = -1;
         CFFileDescriptorInvalidate(app->scheduler_control_fd);
         CFRelease(app->scheduler_control_fd);
+    } else if (app->scheduler_control_pipe[0] >= 0) {
+        close(app->scheduler_control_pipe[0]);
     }
     if (app->scheduler_control_pipe[1] >= 0)
         close(app->scheduler_control_pipe[1]);
@@ -1264,6 +1269,7 @@ main(int argc, char **argv)
         .x_sign = -1.0,
         .y_sign = -1.0,
         .suppress_middle_click = true,
+        .scheduler_control_pipe = {-1, -1},
     };
     struct macos_trackpoint_config config;
     char config_path[1024];
